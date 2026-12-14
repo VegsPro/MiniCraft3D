@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Simple block/cube icon -->
+    <path
+        android:fillColor="#4ADE80"
+        android:pathData="M30,40 L54,28 L78,40 L78,68 L54,80 L30,68 Z"/>
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M30,40 L54,52 L54,80 L30,68 Z"/>
+    <path
+        android:fillColor="#16A34A"
+        android:pathData="M54,52 L78,40 L78,68 L54,80 Z"/>
+    <path
+        android:fillColor="#A3E635"
+        android:pathData="M40,48 L50,43 L60,48 L60,58 L50,63 L40,58 Z"/>
+</vector>
