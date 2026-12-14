@@ -22,19 +22,15 @@ class GameEngine(
     var network: LanNetwork? = null
     var controls = ControlSettings()
 
-    // continuous input from multi-touch
     var moveForward = 0f
     var moveStrafe = 0f
     var lookDx = 0f
     var lookDy = 0f
     var jumpPressed = false
     var jumpHeld = false
-
-    // PE-style: hold to break, tap to place / attack
     var breakHeld = false
     var placePressed = false
     var attackPressed = false
-
     var breakProgress = 0f
     var breakTarget: World.RayHit? = null
 
@@ -43,22 +39,48 @@ class GameEngine(
     private var lastTime = System.nanoTime()
     private var frameCount = 0
     private var loopJob: Job? = null
-    private val rng = Random(seed xor System.currentTimeMillis())
+    private val rng = Random(seed xor 0xC0FFEE)
+    private var spawnTimer = 0f
 
     init {
-        val sx = world.sizeX / 2
-        val sz = world.sizeZ / 2
+        // load spawn area
+        world.ensureLoaded(0f, 0f)
+        val sx = 0
+        val sz = 0
         val sy = world.surfaceY(sx, sz).toFloat() + 0.1f
-        player = Player(sx.toFloat() + 0.5f, sy, sz.toFloat() + 0.5f)
+        player = Player(sx + 0.5f, sy, sz + 0.5f)
+        world.ensureLoaded(player.x, player.z)
 
-        repeat(10) {
-            val mx = rng.nextInt(6, world.sizeX - 6)
-            val mz = rng.nextInt(6, world.sizeZ - 6)
+        // initial mobs of all types
+        spawnInitialMobs()
+        onChat("Сид: $seed · бесконечный мир")
+        onChat("Мобы: зомби, скелет, крипер, паук, эндермен, корова, овца, свинья, курица, волк")
+    }
+
+    private fun spawnInitialMobs() {
+        val types = Mob.MobType.entries
+        repeat(14) {
+            val mx = rng.nextInt(-24, 25)
+            val mz = rng.nextInt(-24, 25)
+            world.ensureLoaded(mx.toFloat(), mz.toFloat())
             val my = world.surfaceY(mx, mz).toFloat()
-            val type = Mob.MobType.entries[rng.nextInt(Mob.MobType.entries.size)]
+            val type = types[rng.nextInt(types.size)]
             mobs.add(Mob(mx + 0.5f, my, mz + 0.5f, type))
         }
-        onChat("Сид мира: $seed")
+    }
+
+    private fun trySpawnNearPlayer() {
+        if (mobs.count { !it.dead } > 22) return
+        val types = Mob.MobType.entries
+        val angle = rng.nextFloat() * Math.PI.toFloat() * 2
+        val dist = 18f + rng.nextFloat() * 12f
+        val mx = (player.x + kotlin.math.sin(angle) * dist).toInt()
+        val mz = (player.z + kotlin.math.cos(angle) * dist).toInt()
+        world.ensureLoaded(mx.toFloat(), mz.toFloat())
+        val my = world.surfaceY(mx, mz).toFloat()
+        if (world.getBlock(mx, my.toInt(), mz).solid) return
+        val type = types[rng.nextInt(types.size)]
+        mobs.add(Mob(mx + 0.5f, my, mz + 0.5f, type))
     }
 
     fun start() {
@@ -82,6 +104,8 @@ class GameEngine(
     }
 
     private fun tick(dt: Float) {
+        world.ensureLoaded(player.x, player.z)
+
         val sens = 0.003f * controls.lookSensitivity
         val inv = if (controls.invertLook) -1f else 1f
         player.yaw += lookDx * sens
@@ -100,9 +124,7 @@ class GameEngine(
             jumpPressed = false
         }
 
-        // auto-jump PE style
         if (controls.autoJump && player.onGround && (kotlin.math.abs(moveForward) > 0.3f || kotlin.math.abs(moveStrafe) > 0.3f)) {
-            // simple: if blocked ahead, jump
             val dir = player.lookDir()
             val aheadX = (player.x + dir[0] * 0.8f).toInt()
             val aheadZ = (player.z + dir[2] * 0.8f).toInt()
@@ -117,10 +139,29 @@ class GameEngine(
 
         handleBreakPlaceAttack(dt)
 
-        for (mob in mobs) {
-            if (mob.dead) continue
-            mob.updateAI(dt, world, rng)
+        // mobs
+        val iter = mobs.iterator()
+        while (iter.hasNext()) {
+            val mob = iter.next()
+            if (mob.dead) {
+                // keep corpse briefly then remove
+                mob.hurtFlash -= dt
+                if (mob.hurtFlash < -2f) iter.remove()
+                continue
+            }
+            // despawn very far
+            if (mob.distanceTo(player.x, player.y, player.z) > 80f) {
+                iter.remove()
+                continue
+            }
+            mob.updateAI(dt, world, rng, player)
             mob.applyPhysics(dt, world)
+        }
+
+        spawnTimer -= dt
+        if (spawnTimer <= 0f) {
+            spawnTimer = 8f + rng.nextFloat() * 6f
+            trySpawnNearPlayer()
         }
 
         network?.sendPosition(player)
@@ -140,23 +181,19 @@ class GameEngine(
         val eyeY = player.y + player.eyeHeight
         val eyeZ = player.z
 
-        // Attack mob first if in crosshair range
         if (attackPressed || breakHeld) {
             attackPressed = false
             val hitMob = findMobInCrosshair(eyeX, eyeY, eyeZ, dir)
             if (hitMob != null && player.attackCooldown <= 0f) {
-                val knockX = dir[0]
-                val knockZ = dir[2]
-                hitMob.hurt(3, knockX, knockZ)
+                hitMob.hurt(4, dir[0], dir[2])
                 player.attackCooldown = 0.35f
-                if (hitMob.dead) onChat("Моб побеждён!")
+                if (hitMob.dead) onChat("${hitMob.type.label} побеждён!")
                 breakProgress = 0f
                 breakTarget = null
                 return
             }
         }
 
-        // Break: hold progress like PE
         if (breakHeld) {
             val hit = world.raycast(eyeX, eyeY, eyeZ, dir[0], dir[1], dir[2])
             if (hit != null && world.getBlock(hit.x, hit.y, hit.z) != BlockType.BEDROCK) {
@@ -165,7 +202,7 @@ class GameEngine(
                     breakTarget = hit
                     breakProgress = 0f
                 }
-                breakProgress += dt * 2.2f // ~0.45s to break
+                breakProgress += dt * 2.2f
                 if (breakProgress >= 1f) {
                     world.setBlock(hit.x, hit.y, hit.z, BlockType.AIR)
                     renderer?.markDirty()
@@ -182,20 +219,13 @@ class GameEngine(
             breakTarget = null
         }
 
-        // Place: single tap
         if (placePressed) {
             placePressed = false
             val hit = world.raycast(eyeX, eyeY, eyeZ, dir[0], dir[1], dir[2])
             if (hit != null) {
-                val nx = when (hit.face) {
-                    0 -> hit.x - 1; 1 -> hit.x + 1; else -> hit.x
-                }
-                val ny = when (hit.face) {
-                    2 -> hit.y - 1; 3 -> hit.y + 1; else -> hit.y
-                }
-                val nz = when (hit.face) {
-                    4 -> hit.z - 1; 5 -> hit.z + 1; else -> hit.z
-                }
+                val nx = when (hit.face) { 0 -> hit.x - 1; 1 -> hit.x + 1; else -> hit.x }
+                val ny = when (hit.face) { 2 -> hit.y - 1; 3 -> hit.y + 1; else -> hit.y }
+                val nz = when (hit.face) { 4 -> hit.z - 1; 5 -> hit.z + 1; else -> hit.z }
                 if (world.getBlock(nx, ny, nz) == BlockType.AIR) {
                     val dx = (nx + 0.5f) - player.x
                     val dy = (ny + 0.5f) - (player.y + player.height / 2)
@@ -213,23 +243,21 @@ class GameEngine(
 
     private fun findMobInCrosshair(ox: Float, oy: Float, oz: Float, dir: FloatArray): Mob? {
         var best: Mob? = null
-        var bestT = 4.5f
+        var bestT = 5f
         for (mob in mobs) {
             if (mob.dead) continue
-            // sphere approx at center of mob
             val cx = mob.x
             val cy = mob.y + mob.height * 0.5f
             val cz = mob.z
-            val toX = cx - ox
-            val toY = cy - oy
-            val toZ = cz - oz
+            val toX = cx - ox; val toY = cy - oy; val toZ = cz - oz
             val t = toX * dir[0] + toY * dir[1] + toZ * dir[2]
             if (t < 0.3f || t > bestT) continue
             val px = ox + dir[0] * t
             val py = oy + dir[1] * t
             val pz = oz + dir[2] * t
             val dist = kotlin.math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy) + (pz - cz) * (pz - cz))
-            if (dist < 0.7f) {
+            val hitR = (mob.width + 0.35f).coerceAtLeast(0.5f)
+            if (dist < hitR) {
                 bestT = t
                 best = mob
             }
