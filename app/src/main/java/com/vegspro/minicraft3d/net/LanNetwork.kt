@@ -20,9 +20,16 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class DiscoveredHost(
+    val name: String,
+    val ip: String,
+    val seed: Long,
+    val lastSeen: Long = System.currentTimeMillis()
+)
+
 /**
- * Simple LAN multiplayer over UDP (positions) + TCP (block changes & handshake).
- * Host listens on 25565 (TCP) and 25566 (UDP). Clients discover via broadcast.
+ * LAN multiplayer with UDP discovery — no need to type IP/port.
+ * Discovery port 25567, game TCP 25565, positions UDP 25566.
  */
 class LanNetwork(
     private val scope: CoroutineScope,
@@ -30,12 +37,16 @@ class LanNetwork(
     private val onBlockChange: (Int, Int, Int, BlockType) -> Unit,
     private val onPlayerJoin: (String) -> Unit,
     private val onPlayerLeave: (String) -> Unit,
-    private val onChat: (String) -> Unit
+    private val onChat: (String) -> Unit,
+    private val worldSeed: Long = 42L,
+    private val hostName: () -> String = { "MiniCraft" }
 ) {
     companion object {
         const val TCP_PORT = 25565
         const val UDP_PORT = 25566
+        const val DISCOVERY_PORT = 25567
         const val TAG = "LanNetwork"
+        private const val MAGIC = "MC3D"
     }
 
     private val running = AtomicBoolean(false)
@@ -43,11 +54,13 @@ class LanNetwork(
     private var localName = "Player"
     private var tcpServer: ServerSocket? = null
     private var udpSocket: DatagramSocket? = null
+    private var discoverySocket: DatagramSocket? = null
     private var clientSocket: Socket? = null
     private val clients = ConcurrentHashMap<String, Socket>()
     private var netJob: Job? = null
 
     val remotePlayers = ConcurrentHashMap<String, Entity>()
+    val discoveredHosts = ConcurrentHashMap<String, DiscoveredHost>()
 
     fun startHost(name: String) {
         if (running.getAndSet(true)) return
@@ -56,12 +69,10 @@ class LanNetwork(
         netJob = scope.launch(Dispatchers.IO) {
             try {
                 tcpServer = ServerSocket(TCP_PORT)
-                udpSocket = DatagramSocket(UDP_PORT)
-                udpSocket?.broadcast = true
-                Log.i(TAG, "Host started on $TCP_PORT / $UDP_PORT")
-                onChat("Хост запущен. Порт $TCP_PORT")
+                udpSocket = DatagramSocket(UDP_PORT).also { it.broadcast = true }
+                discoverySocket = DatagramSocket(DISCOVERY_PORT).also { it.broadcast = true }
+                onChat("Хост запущен. Ищите мир в сети…")
 
-                // accept TCP clients
                 launch {
                     while (isActive && running.get()) {
                         try {
@@ -73,9 +84,7 @@ class LanNetwork(
                                 clients[pname] = sock
                                 onPlayerJoin(pname)
                                 onChat("$pname присоединился")
-                                // send ack
-                                sock.getOutputStream().write("OK\n".toByteArray())
-                                // listen for block msgs from this client
+                                sock.getOutputStream().write("OK:$worldSeed\n".toByteArray())
                                 launch { handleClientTcp(pname, sock) }
                             }
                         } catch (e: Exception) {
@@ -84,10 +93,8 @@ class LanNetwork(
                     }
                 }
 
-                // UDP receive loop
                 launch { udpReceiveLoop() }
-                // UDP broadcast positions
-                launch { udpSendLoop() }
+                launch { discoveryBroadcastLoop() }
             } catch (e: Exception) {
                 Log.e(TAG, "Host error", e)
                 onChat("Ошибка хоста: ${e.message}")
@@ -106,19 +113,83 @@ class LanNetwork(
                 clientSocket!!.connect(InetSocketAddress(hostIp, TCP_PORT), 4000)
                 clientSocket!!.getOutputStream().write("JOIN:$name\n".toByteArray())
                 val resp = clientSocket!!.getInputStream().bufferedReader().readLine()
-                if (resp != "OK") throw Exception("Join rejected")
+                if (resp == null || !resp.startsWith("OK")) throw Exception("Join rejected")
                 onChat("Подключено к $hostIp")
-                udpSocket = DatagramSocket()
-                udpSocket!!.broadcast = true
-
+                udpSocket = DatagramSocket().also { it.broadcast = true }
                 launch { handleClientTcp(name, clientSocket!!) }
                 launch { udpReceiveLoop() }
-                launch { udpSendLoop(hostIp) }
             } catch (e: Exception) {
                 Log.e(TAG, "Client error", e)
                 onChat("Не удалось подключиться: ${e.message}")
                 stop()
             }
+        }
+    }
+
+    /** Scan LAN for hosts (call from menu). */
+    fun startDiscovery(scope: CoroutineScope) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val sock = DatagramSocket().also { it.broadcast = true; it.soTimeout = 800 }
+                // send probe
+                val probe = "MC3D_PROBE".toByteArray()
+                val broadcast = InetAddress.getByName("255.255.255.255")
+                try {
+                    sock.send(DatagramPacket(probe, probe.size, broadcast, DISCOVERY_PORT))
+                } catch (_: Exception) {}
+
+                val buf = ByteArray(256)
+                val packet = DatagramPacket(buf, buf.size)
+                val end = System.currentTimeMillis() + 2500
+                while (System.currentTimeMillis() < end) {
+                    try {
+                        sock.receive(packet)
+                        val msg = String(packet.data, 0, packet.length)
+                        // MC3D|name|seed
+                        if (msg.startsWith("$MAGIC|")) {
+                            val parts = msg.split("|")
+                            if (parts.size >= 3) {
+                                val hname = parts[1]
+                                val seed = parts[2].toLongOrNull() ?: 0L
+                                val ip = packet.address.hostAddress ?: continue
+                                discoveredHosts[ip] = DiscoveredHost(hname, ip, seed)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // timeout — send another probe
+                        try {
+                            sock.send(DatagramPacket(probe, probe.size, broadcast, DISCOVERY_PORT))
+                        } catch (_: Exception) {}
+                    }
+                }
+                sock.close()
+            } catch (e: Exception) {
+                Log.w(TAG, "discovery: ${e.message}")
+            }
+        }
+    }
+
+    private suspend fun discoveryBroadcastLoop() {
+        val sock = discoverySocket ?: return
+        val msg = "$MAGIC|${hostName()}|$worldSeed".toByteArray()
+        val broadcast = InetAddress.getByName("255.255.255.255")
+        val buf = ByteArray(64)
+        val packet = DatagramPacket(buf, buf.size)
+        // also listen for probes and reply
+        sock.soTimeout = 500
+        while (running.get()) {
+            try {
+                // announce
+                sock.send(DatagramPacket(msg, msg.size, broadcast, DISCOVERY_PORT))
+            } catch (_: Exception) {}
+            try {
+                sock.receive(packet)
+                val got = String(packet.data, 0, packet.length)
+                if (got == "MC3D_PROBE") {
+                    sock.send(DatagramPacket(msg, msg.size, packet.address, packet.port))
+                }
+            } catch (_: Exception) {}
+            delay(1000)
         }
     }
 
@@ -129,7 +200,6 @@ class LanNetwork(
                 val line = reader.readLine() ?: break
                 when {
                     line.startsWith("BLOCK:") -> {
-                        // BLOCK:x,y,z,id
                         val parts = line.removePrefix("BLOCK:").split(",")
                         if (parts.size == 4) {
                             val x = parts[0].toInt()
@@ -137,7 +207,6 @@ class LanNetwork(
                             val z = parts[2].toInt()
                             val id = parts[3].toByte()
                             onBlockChange(x, y, z, BlockType.fromId(id))
-                            // host relays to others
                             if (isHost) broadcastTcp(line, exclude = name)
                         }
                     }
@@ -182,13 +251,6 @@ class LanNetwork(
         }
     }
 
-    private suspend fun udpSendLoop(targetIp: String? = null) {
-        // filled from outside via sendPosition
-        while (running.get()) {
-            delay(50)
-        }
-    }
-
     fun sendPosition(player: Player) {
         if (!running.get()) return
         scope.launch(Dispatchers.IO) {
@@ -203,15 +265,8 @@ class LanNetwork(
                 bb.putFloat(player.yaw)
                 bb.putFloat(player.pitch)
                 val data = bb.array()
-                if (isHost) {
-                    // broadcast
-                    val broadcast = InetAddress.getByName("255.255.255.255")
-                    udpSocket?.send(DatagramPacket(data, data.size, broadcast, UDP_PORT))
-                } else {
-                    // send to host (and host will rebroadcast ideally; simplified: clients also broadcast)
-                    val broadcast = InetAddress.getByName("255.255.255.255")
-                    udpSocket?.send(DatagramPacket(data, data.size, broadcast, UDP_PORT))
-                }
+                val broadcast = InetAddress.getByName("255.255.255.255")
+                udpSocket?.send(DatagramPacket(data, data.size, broadcast, UDP_PORT))
             } catch (e: Exception) {
                 Log.w(TAG, "UDP send: ${e.message}")
             }
@@ -223,11 +278,8 @@ class LanNetwork(
         val msg = "BLOCK:$x,$y,$z,${type.id}\n"
         scope.launch(Dispatchers.IO) {
             try {
-                if (isHost) {
-                    broadcastTcp(msg)
-                } else {
-                    clientSocket?.getOutputStream()?.write(msg.toByteArray())
-                }
+                if (isHost) broadcastTcp(msg)
+                else clientSocket?.getOutputStream()?.write(msg.toByteArray())
             } catch (e: Exception) {
                 Log.w(TAG, "block send: ${e.message}")
             }
@@ -237,9 +289,7 @@ class LanNetwork(
     private fun broadcastTcp(msg: String, exclude: String? = null) {
         for ((name, sock) in clients) {
             if (name == exclude) continue
-            try {
-                sock.getOutputStream().write(msg.toByteArray())
-            } catch (_: Exception) {}
+            try { sock.getOutputStream().write(msg.toByteArray()) } catch (_: Exception) {}
         }
     }
 
@@ -248,6 +298,7 @@ class LanNetwork(
         netJob?.cancel()
         try { tcpServer?.close() } catch (_: Exception) {}
         try { udpSocket?.close() } catch (_: Exception) {}
+        try { discoverySocket?.close() } catch (_: Exception) {}
         try { clientSocket?.close() } catch (_: Exception) {}
         clients.values.forEach { try { it.close() } catch (_: Exception) {} }
         clients.clear()

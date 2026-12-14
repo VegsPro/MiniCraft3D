@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.lifecycleScope
+import com.vegspro.minicraft3d.game.ControlSettings
 import com.vegspro.minicraft3d.game.GameEngine
 import com.vegspro.minicraft3d.ui.GameScreen
 import com.vegspro.minicraft3d.ui.MenuScreen
@@ -36,29 +37,36 @@ class MainActivity : ComponentActivity() {
                     var playerName by remember { mutableStateOf("Player") }
                     var isHost by remember { mutableStateOf(false) }
                     var hostIp by remember { mutableStateOf("") }
+                    var worldSeed by remember { mutableStateOf(42L) }
                     var engine by remember { mutableStateOf<GameEngine?>(null) }
+                    var controls by remember { mutableStateOf(ControlSettings.load(this@MainActivity)) }
 
                     when (screen) {
                         "menu" -> MenuScreen(
-                            onHost = { name ->
+                            controls = controls,
+                            onControlsChanged = { controls = it },
+                            onHost = { name, seed ->
                                 playerName = name
                                 isHost = true
                                 hostIp = ""
-                                engine = GameEngine(lifecycleScope)
+                                worldSeed = seed
+                                engine = GameEngine(lifecycleScope, seed)
                                 screen = "game"
                             },
                             onJoin = { name, ip ->
                                 playerName = name
                                 isHost = false
                                 hostIp = ip
-                                engine = GameEngine(lifecycleScope)
+                                worldSeed = 42L
+                                engine = GameEngine(lifecycleScope, worldSeed)
                                 screen = "game"
                             },
-                            onSingle = { name ->
+                            onSingle = { name, seed ->
                                 playerName = name
                                 isHost = false
                                 hostIp = ""
-                                engine = GameEngine(lifecycleScope)
+                                worldSeed = seed
+                                engine = GameEngine(lifecycleScope, seed)
                                 screen = "game"
                             }
                         )
@@ -69,6 +77,7 @@ class MainActivity : ComponentActivity() {
                                 playerName = playerName,
                                 isHost = isHost,
                                 hostIp = hostIp,
+                                controls = controls,
                                 onExit = {
                                     eng.stop()
                                     engine = null

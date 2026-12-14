@@ -12,29 +12,38 @@ import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 class GameEngine(
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    val seed: Long = 42L
 ) {
-    val world = World(seed = 42L)
+    val world = World(seed = seed)
     val player: Player
     val mobs = mutableListOf<Mob>()
     var renderer: VoxelRenderer? = null
     var network: LanNetwork? = null
+    var controls = ControlSettings()
 
-    // input
+    // continuous input from multi-touch
     var moveForward = 0f
     var moveStrafe = 0f
     var lookDx = 0f
     var lookDy = 0f
     var jumpPressed = false
-    var actionBreak = false
-    var actionPlace = false
+    var jumpHeld = false
+
+    // PE-style: hold to break, tap to place / attack
+    var breakHeld = false
+    var placePressed = false
+    var attackPressed = false
+
+    var breakProgress = 0f
+    var breakTarget: World.RayHit? = null
 
     var chatLog = mutableListOf<String>()
     var fps = 0
     private var lastTime = System.nanoTime()
     private var frameCount = 0
     private var loopJob: Job? = null
-    private val rng = Random(System.currentTimeMillis())
+    private val rng = Random(seed xor System.currentTimeMillis())
 
     init {
         val sx = world.sizeX / 2
@@ -42,14 +51,14 @@ class GameEngine(
         val sy = world.surfaceY(sx, sz).toFloat() + 0.1f
         player = Player(sx.toFloat() + 0.5f, sy, sz.toFloat() + 0.5f)
 
-        // spawn some mobs
-        repeat(8) {
-            val mx = rng.nextInt(8, world.sizeX - 8)
-            val mz = rng.nextInt(8, world.sizeZ - 8)
+        repeat(10) {
+            val mx = rng.nextInt(6, world.sizeX - 6)
+            val mz = rng.nextInt(6, world.sizeZ - 6)
             val my = world.surfaceY(mx, mz).toFloat()
             val type = Mob.MobType.entries[rng.nextInt(Mob.MobType.entries.size)]
             mobs.add(Mob(mx + 0.5f, my, mz + 0.5f, type))
         }
+        onChat("Сид мира: $seed")
     }
 
     fun start() {
@@ -61,7 +70,7 @@ class GameEngine(
                 val dt = ((now - last) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.05f)
                 last = now
                 tick(dt)
-                delay(8) // ~120 max
+                delay(8)
             }
         }
     }
@@ -73,47 +82,110 @@ class GameEngine(
     }
 
     private fun tick(dt: Float) {
-        // look
-        player.yaw += lookDx * 0.003f
-        player.pitch = (player.pitch + lookDy * 0.003f).coerceIn(-1.4f, 1.4f)
+        val sens = 0.003f * controls.lookSensitivity
+        val inv = if (controls.invertLook) -1f else 1f
+        player.yaw += lookDx * sens
+        player.pitch = (player.pitch + lookDy * sens * inv).coerceIn(-1.4f, 1.4f)
         lookDx = 0f
         lookDy = 0f
 
-        // movement relative to yaw
         val speed = if (player.onGround) 5.5f else 4f
         val sinY = kotlin.math.sin(player.yaw)
         val cosY = kotlin.math.cos(player.yaw)
         player.vx += (sinY * moveForward + cosY * moveStrafe) * speed * dt * 8f
         player.vz += (-cosY * moveForward + sinY * moveStrafe) * speed * dt * 8f
 
-        if (jumpPressed && player.onGround) {
+        if ((jumpPressed || jumpHeld) && player.onGround) {
             player.vy = 7.5f
             jumpPressed = false
         }
 
-        player.applyPhysics(dt, world)
-
-        // actions
-        if (actionBreak) {
-            actionBreak = false
+        // auto-jump PE style
+        if (controls.autoJump && player.onGround && (kotlin.math.abs(moveForward) > 0.3f || kotlin.math.abs(moveStrafe) > 0.3f)) {
+            // simple: if blocked ahead, jump
             val dir = player.lookDir()
-            val hit = world.raycast(
-                player.x, player.y + player.eyeHeight, player.z,
-                dir[0], dir[1], dir[2]
-            )
-            if (hit != null && world.getBlock(hit.x, hit.y, hit.z) != BlockType.BEDROCK) {
-                world.setBlock(hit.x, hit.y, hit.z, BlockType.AIR)
-                renderer?.markDirty()
-                network?.sendBlockChange(hit.x, hit.y, hit.z, BlockType.AIR)
+            val aheadX = (player.x + dir[0] * 0.8f).toInt()
+            val aheadZ = (player.z + dir[2] * 0.8f).toInt()
+            val footY = player.y.toInt()
+            if (world.getBlock(aheadX, footY, aheadZ).solid && !world.getBlock(aheadX, footY + 1, aheadZ).solid) {
+                player.vy = 7.5f
             }
         }
-        if (actionPlace) {
-            actionPlace = false
-            val dir = player.lookDir()
-            val hit = world.raycast(
-                player.x, player.y + player.eyeHeight, player.z,
-                dir[0], dir[1], dir[2]
-            )
+
+        player.applyPhysics(dt, world)
+        if (player.attackCooldown > 0f) player.attackCooldown -= dt
+
+        handleBreakPlaceAttack(dt)
+
+        for (mob in mobs) {
+            if (mob.dead) continue
+            mob.updateAI(dt, world, rng)
+            mob.applyPhysics(dt, world)
+        }
+
+        network?.sendPosition(player)
+
+        frameCount++
+        val t = System.nanoTime()
+        if (t - lastTime >= 1_000_000_000L) {
+            fps = frameCount
+            frameCount = 0
+            lastTime = t
+        }
+    }
+
+    private fun handleBreakPlaceAttack(dt: Float) {
+        val dir = player.lookDir()
+        val eyeX = player.x
+        val eyeY = player.y + player.eyeHeight
+        val eyeZ = player.z
+
+        // Attack mob first if in crosshair range
+        if (attackPressed || breakHeld) {
+            attackPressed = false
+            val hitMob = findMobInCrosshair(eyeX, eyeY, eyeZ, dir)
+            if (hitMob != null && player.attackCooldown <= 0f) {
+                val knockX = dir[0]
+                val knockZ = dir[2]
+                hitMob.hurt(3, knockX, knockZ)
+                player.attackCooldown = 0.35f
+                if (hitMob.dead) onChat("Моб побеждён!")
+                breakProgress = 0f
+                breakTarget = null
+                return
+            }
+        }
+
+        // Break: hold progress like PE
+        if (breakHeld) {
+            val hit = world.raycast(eyeX, eyeY, eyeZ, dir[0], dir[1], dir[2])
+            if (hit != null && world.getBlock(hit.x, hit.y, hit.z) != BlockType.BEDROCK) {
+                val same = breakTarget?.let { it.x == hit.x && it.y == hit.y && it.z == hit.z } == true
+                if (!same) {
+                    breakTarget = hit
+                    breakProgress = 0f
+                }
+                breakProgress += dt * 2.2f // ~0.45s to break
+                if (breakProgress >= 1f) {
+                    world.setBlock(hit.x, hit.y, hit.z, BlockType.AIR)
+                    renderer?.markDirty()
+                    network?.sendBlockChange(hit.x, hit.y, hit.z, BlockType.AIR)
+                    breakProgress = 0f
+                    breakTarget = null
+                }
+            } else {
+                breakProgress = 0f
+                breakTarget = null
+            }
+        } else {
+            breakProgress = 0f
+            breakTarget = null
+        }
+
+        // Place: single tap
+        if (placePressed) {
+            placePressed = false
+            val hit = world.raycast(eyeX, eyeY, eyeZ, dir[0], dir[1], dir[2])
             if (hit != null) {
                 val nx = when (hit.face) {
                     0 -> hit.x - 1; 1 -> hit.x + 1; else -> hit.x
@@ -125,11 +197,10 @@ class GameEngine(
                     4 -> hit.z - 1; 5 -> hit.z + 1; else -> hit.z
                 }
                 if (world.getBlock(nx, ny, nz) == BlockType.AIR) {
-                    // don't place inside player
                     val dx = (nx + 0.5f) - player.x
                     val dy = (ny + 0.5f) - (player.y + player.height / 2)
                     val dz = (nz + 0.5f) - player.z
-                    if (dx * dx + dy * dy + dz * dz > 0.6f) {
+                    if (dx * dx + dy * dy + dz * dz > 0.55f) {
                         val type = player.inventory.getOrElse(player.invIndex) { BlockType.DIRT }
                         world.setBlock(nx, ny, nz, type)
                         renderer?.markDirty()
@@ -138,25 +209,32 @@ class GameEngine(
                 }
             }
         }
+    }
 
-        // mobs
+    private fun findMobInCrosshair(ox: Float, oy: Float, oz: Float, dir: FloatArray): Mob? {
+        var best: Mob? = null
+        var bestT = 4.5f
         for (mob in mobs) {
-            if (mob.health <= 0) continue
-            mob.updateAI(dt, world, rng)
-            mob.applyPhysics(dt, world)
+            if (mob.dead) continue
+            // sphere approx at center of mob
+            val cx = mob.x
+            val cy = mob.y + mob.height * 0.5f
+            val cz = mob.z
+            val toX = cx - ox
+            val toY = cy - oy
+            val toZ = cz - oz
+            val t = toX * dir[0] + toY * dir[1] + toZ * dir[2]
+            if (t < 0.3f || t > bestT) continue
+            val px = ox + dir[0] * t
+            val py = oy + dir[1] * t
+            val pz = oz + dir[2] * t
+            val dist = kotlin.math.sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy) + (pz - cz) * (pz - cz))
+            if (dist < 0.7f) {
+                bestT = t
+                best = mob
+            }
         }
-
-        // network position
-        network?.sendPosition(player)
-
-        // fps
-        frameCount++
-        val t = System.nanoTime()
-        if (t - lastTime >= 1_000_000_000L) {
-            fps = frameCount
-            frameCount = 0
-            lastTime = t
-        }
+        return best
     }
 
     fun setupNetwork(scope: CoroutineScope): LanNetwork {
@@ -177,7 +255,9 @@ class GameEngine(
                 network?.remotePlayers?.remove(name)
                 onChat("$name вышел")
             },
-            onChat = { msg -> onChat(msg) }
+            onChat = { msg -> onChat(msg) },
+            worldSeed = seed,
+            hostName = { "Мир $seed" }
         )
         network = net
         return net

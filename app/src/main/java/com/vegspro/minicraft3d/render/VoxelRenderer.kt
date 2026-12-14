@@ -114,8 +114,9 @@ class VoxelRenderer(
 
         // draw mobs as colored cubes
         for (mob in mobs) {
-            if (mob.health <= 0) continue
-            drawBox(mob.x, mob.y, mob.z, mob.width * 2, mob.height, mob.width * 2, mob.type.color)
+            if (mob.dead || mob.health <= 0) continue
+            val col = if (mob.hurtFlash > 0f) floatArrayOf(1f, 0.3f, 0.3f, 1f) else mob.type.color
+            drawBox(mob.x, mob.y, mob.z, mob.width * 2, mob.height, mob.width * 2, col)
         }
         // other players
         for (op in otherPlayers()) {

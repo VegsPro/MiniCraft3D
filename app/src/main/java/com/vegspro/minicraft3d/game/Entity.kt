@@ -28,6 +28,13 @@ open class Entity(
             -cos(yaw) * cp
         )
     }
+
+    fun distanceTo(ox: Float, oy: Float, oz: Float): Float {
+        val dx = x - ox
+        val dy = y + height / 2f - oy
+        val dz = z - oz
+        return sqrt(dx * dx + dy * dy + dz * dz)
+    }
 }
 
 class Player(x: Float, y: Float, z: Float) : Entity(x, y, z) {
@@ -38,6 +45,7 @@ class Player(x: Float, y: Float, z: Float) : Entity(x, y, z) {
         BlockType.GRASS, BlockType.SAND
     )
     var invIndex = 0
+    var attackCooldown = 0f
 }
 
 class Mob(
@@ -49,6 +57,8 @@ class Mob(
     var targetYaw = yaw
     var walkTimer = 0f
     var health = type.maxHealth
+    var hurtFlash = 0f
+    var dead = false
 
     enum class MobType(val maxHealth: Int, val color: FloatArray, val speed: Float) {
         ZOMBIE(10, floatArrayOf(0.2f, 0.55f, 0.2f, 1f), 1.4f),
@@ -56,7 +66,22 @@ class Mob(
         PIG(6, floatArrayOf(0.9f, 0.55f, 0.55f, 1f), 1.6f)
     }
 
+    fun hurt(damage: Int, knockX: Float, knockZ: Float) {
+        if (dead) return
+        health -= damage
+        hurtFlash = 0.3f
+        vx += knockX * 4f
+        vz += knockZ * 4f
+        vy += 2f
+        if (health <= 0) {
+            dead = true
+            health = 0
+        }
+    }
+
     fun updateAI(dt: Float, world: World, rng: Random) {
+        if (dead) return
+        if (hurtFlash > 0f) hurtFlash -= dt
         walkTimer -= dt
         if (walkTimer <= 0f) {
             targetYaw = rng.nextFloat() * (Math.PI * 2).toFloat()
@@ -69,24 +94,18 @@ class Mob(
     }
 }
 
-/** Simple AABB physics against solid blocks. */
 fun Entity.applyPhysics(dt: Float, world: World) {
-    // gravity
     vy -= 18f * dt
     if (vy < -25f) vy = -25f
 
-    // move X
     x += vx * dt
     resolveAxis(world, 0)
-    // move Z
     z += vz * dt
     resolveAxis(world, 2)
-    // move Y
     y += vy * dt
     onGround = false
     resolveAxis(world, 1)
 
-    // friction
     vx *= if (onGround) 0.7f else 0.95f
     vz *= if (onGround) 0.7f else 0.95f
 }
@@ -104,7 +123,6 @@ private fun Entity.resolveAxis(world: World, axis: Int) {
         for (by in minY..maxY) {
             for (bz in minZ..maxZ) {
                 if (!world.getBlock(bx, by, bz).solid) continue
-                // AABB of block
                 val bMinX = bx.toFloat()
                 val bMaxX = bx + 1f
                 val bMinY = by.toFloat()
@@ -124,12 +142,11 @@ private fun Entity.resolveAxis(world: World, axis: Int) {
                     eMaxZ <= bMinZ || eMinZ >= bMaxZ) continue
 
                 when (axis) {
-                    0 -> { // X
-                        if (vx > 0) x = bMinX - halfW
-                        else x = bMaxX + halfW
+                    0 -> {
+                        if (vx > 0) x = bMinX - halfW else x = bMaxX + halfW
                         vx = 0f
                     }
-                    1 -> { // Y
+                    1 -> {
                         if (vy > 0) {
                             y = bMinY - height
                             vy = 0f
@@ -139,9 +156,8 @@ private fun Entity.resolveAxis(world: World, axis: Int) {
                             onGround = true
                         }
                     }
-                    2 -> { // Z
-                        if (vz > 0) z = bMinZ - halfW
-                        else z = bMaxZ + halfW
+                    2 -> {
+                        if (vz > 0) z = bMinZ - halfW else z = bMaxZ + halfW
                         vz = 0f
                     }
                 }

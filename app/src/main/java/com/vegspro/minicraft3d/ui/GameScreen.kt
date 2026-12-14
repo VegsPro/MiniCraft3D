@@ -1,15 +1,11 @@
 package com.vegspro.minicraft3d.ui
 
-import android.opengl.GLSurfaceView
-import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,20 +14,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,17 +31,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.vegspro.minicraft3d.game.BlockType
+import com.vegspro.minicraft3d.game.ControlSettings
 import com.vegspro.minicraft3d.game.GameEngine
-import com.vegspro.minicraft3d.render.VoxelRenderer
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun GameScreen(
@@ -58,18 +49,20 @@ fun GameScreen(
     playerName: String,
     isHost: Boolean,
     hostIp: String,
+    controls: ControlSettings,
     onExit: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val ctx = LocalContext.current
     var fps by remember { mutableStateOf(0) }
     var chat by remember { mutableStateOf(listOf<String>()) }
     var showMenu by remember { mutableStateOf(false) }
-
-    // joystick state
-    var joyX by remember { mutableFloatStateOf(0f) }
-    var joyY by remember { mutableFloatStateOf(0f) }
+    var breakProg by remember { mutableStateOf(0f) }
+    var touchView by remember { mutableStateOf<TouchGameView?>(null) }
+    val density = LocalDensity.current
 
     LaunchedEffect(Unit) {
+        engine.controls = controls
         val net = engine.setupNetwork(scope)
         if (isHost) net.startHost(playerName)
         else if (hostIp.isNotBlank()) net.startClient(playerName, hostIp)
@@ -77,8 +70,7 @@ fun GameScreen(
         while (true) {
             fps = engine.fps
             chat = engine.chatLog.toList()
-            engine.moveForward = -joyY
-            engine.moveStrafe = joyX
+            breakProg = engine.breakProgress
             delay(50)
         }
     }
@@ -88,52 +80,41 @@ fun GameScreen(
     }
 
     Box(Modifier.fillMaxSize()) {
-        // OpenGL surface
         AndroidView(
-            factory = { ctx ->
-                GLSurfaceView(ctx).apply {
-                    setEGLContextClientVersion(2)
-                    val renderer = VoxelRenderer(
-                        world = engine.world,
-                        player = engine.player,
-                        mobs = engine.mobs,
-                        otherPlayers = { engine.network?.remotePlayers?.values?.toList() ?: emptyList() }
-                    )
-                    engine.renderer = renderer
-                    setRenderer(renderer)
-                    renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-
-                    var lastX = 0f
-                    var lastY = 0f
-                    setOnTouchListener { _, event ->
-                        when (event.actionMasked) {
-                            MotionEvent.ACTION_DOWN -> {
-                                lastX = event.x
-                                lastY = event.y
-                            }
-                            MotionEvent.ACTION_MOVE -> {
-                                if (event.x > width / 2) {
-                                    engine.lookDx += event.x - lastX
-                                    engine.lookDy += event.y - lastY
-                                }
-                                lastX = event.x
-                                lastY = event.y
-                            }
-                        }
-                        true
-                    }
-                }
+            factory = { c ->
+                TouchGameView(c, engine, controls).also { touchView = it }
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize(),
+            update = { v -> touchView = v }
         )
 
         // Crosshair
         Box(
             Modifier
                 .align(Alignment.Center)
-                .size(16.dp)
-                .border(1.5.dp, Color.White.copy(alpha = 0.8f), CircleShape)
+                .size(18.dp)
+                .border(1.5.dp, Color.White.copy(0.85f), CircleShape)
         )
+        Box(
+            Modifier
+                .align(Alignment.Center)
+                .size(2.dp)
+                .background(Color.White.copy(0.9f), CircleShape)
+        )
+
+        // Break progress
+        if (breakProg > 0.05f) {
+            LinearProgressIndicator(
+                progress = { breakProg },
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(top = 40.dp)
+                    .width(80.dp)
+                    .height(4.dp),
+                color = Color(0xFF4ADE80),
+                trackColor = Color.White.copy(0.2f)
+            )
+        }
 
         // HUD top
         Row(
@@ -144,12 +125,12 @@ fun GameScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "FPS: $fps  HP: ${engine.player.health}",
+                "FPS: $fps  HP: ${engine.player.health}  Сид: ${engine.seed}",
                 color = Color.White,
-                fontSize = 13.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
-                    .background(Color.Black.copy(0.4f), RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(0.45f), RoundedCornerShape(6.dp))
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             )
             Spacer(Modifier.weight(1f))
@@ -158,96 +139,119 @@ fun GameScreen(
             }
         }
 
-        // Chat
         Column(
             Modifier
                 .align(Alignment.TopStart)
                 .padding(top = 40.dp, start = 8.dp)
-                .width(220.dp)
+                .width(240.dp)
         ) {
-            chat.takeLast(5).forEach {
+            chat.takeLast(4).forEach {
                 Text(it, color = Color.White.copy(0.9f), fontSize = 11.sp)
             }
         }
 
-        // Left joystick
-        Box(
-            Modifier
-                .align(Alignment.BottomStart)
-                .padding(24.dp)
-                .size(120.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(0.15f))
-                .border(1.dp, Color.White.copy(0.3f), CircleShape)
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragEnd = { joyX = 0f; joyY = 0f },
-                        onDragCancel = { joyX = 0f; joyY = 0f }
-                    ) { change, drag ->
-                        change.consume()
-                        val max = 80f
-                        joyX = (joyX + drag.x / max).coerceIn(-1f, 1f)
-                        joyY = (joyY + drag.y / max).coerceIn(-1f, 1f)
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
+        // Joystick visual (left) — actual input is multi-touch on GL view
+        if (controls.useJoystick) {
             Box(
                 Modifier
-                    .size(40.dp)
+                    .align(Alignment.BottomStart)
+                    .padding(20.dp)
+                    .size(110.dp)
                     .clip(CircleShape)
-                    .background(Color.White.copy(0.5f))
-            )
+                    .background(Color.White.copy(0.12f))
+                    .border(1.dp, Color.White.copy(0.25f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(0.4f))
+                )
+            }
         }
 
-        // Right buttons: jump, break, place
+        // PE-style buttons bottom-right: Jump, Break (hold), Place (tap)
         Column(
             Modifier
                 .align(Alignment.BottomEnd)
-                .padding(20.dp),
+                .padding(16.dp),
             horizontalAlignment = Alignment.End
         ) {
-            ActionBtn("Ломать") { engine.actionBreak = true }
-            Spacer(Modifier.height(10.dp))
-            ActionBtn("Ставить") { engine.actionPlace = true }
-            Spacer(Modifier.height(10.dp))
-            ActionBtn("Прыжок") { engine.jumpPressed = true }
-            Spacer(Modifier.height(12.dp))
-            // inventory
-            Row {
+            // Hotbar
+            Row(Modifier.padding(bottom = 10.dp)) {
                 engine.player.inventory.forEachIndexed { i, type ->
                     val selected = i == engine.player.invIndex
-                    Box(
-                        Modifier
-                            .size(36.dp)
+                    TextButton(
+                        onClick = { engine.player.invIndex = i },
+                        modifier = Modifier
+                            .size(40.dp)
                             .padding(2.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(if (selected) Color(0xFF38BDF8) else Color.DarkGray)
-                            .border(1.dp, Color.White.copy(0.4f), RoundedCornerShape(4.dp))
-                            .padding(2.dp),
-                        contentAlignment = Alignment.Center
+                            .background(
+                                if (selected) Color(0xFF38BDF8) else Color(0xAA222222),
+                                RoundedCornerShape(4.dp)
+                            )
                     ) {
-                        Text(
-                            type.name.take(2),
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            modifier = Modifier.pointerInput(i) {
-                                // tap to select
-                            }
-                        )
+                        Text(type.name.take(2), color = Color.White, fontSize = 9.sp)
                     }
                 }
             }
-            // quick select
+
             Row {
-                TextButton(onClick = {
-                    engine.player.invIndex =
-                        (engine.player.invIndex - 1).mod(engine.player.inventory.size)
-                }) { Text("<", color = Color.White) }
-                TextButton(onClick = {
-                    engine.player.invIndex =
-                        (engine.player.invIndex + 1).mod(engine.player.inventory.size)
-                }) { Text(">", color = Color.White) }
+                PeButton(
+                    label = "Ломать",
+                    color = Color(0xAAEF4444),
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInRoot()
+                            touchView?.let { tv ->
+                                // will set all zones together below
+                            }
+                        }
+                )
+                Spacer(Modifier.width(10.dp))
+                PeButton(label = "Ставить", color = Color(0xAA22C55E))
+            }
+            Spacer(Modifier.height(10.dp))
+            PeButton(
+                label = "⬆",
+                color = Color(0xAA3B82F6),
+                modifier = Modifier.size(64.dp)
+            )
+        }
+
+        // Invisible overlay to report button screen positions to TouchGameView
+        // Using a post-layout effect via onGloballyPositioned on a full overlay is complex;
+        // approximate PE zones as bottom-right fractions of the view.
+        LaunchedEffect(touchView, density) {
+            while (true) {
+                val tv = touchView
+                if (tv != null && tv.width > 0) {
+                    val w = tv.width.toFloat()
+                    val h = tv.height.toFloat()
+                    // Approximate PE layout (matches visual buttons)
+                    // Jump: bottom-right circle-ish
+                    val jumpL = w - dpToPx(80f, density)
+                    val jumpT = h - dpToPx(80f, density)
+                    val jumpR = w - dpToPx(12f, density)
+                    val jumpB = h - dpToPx(12f, density)
+                    // Break
+                    val breakL = w - dpToPx(180f, density)
+                    val breakT = h - dpToPx(140f, density)
+                    val breakR = w - dpToPx(100f, density)
+                    val breakB = h - dpToPx(90f, density)
+                    // Place
+                    val placeL = w - dpToPx(95f, density)
+                    val placeT = h - dpToPx(140f, density)
+                    val placeR = w - dpToPx(12f, density)
+                    val placeB = h - dpToPx(90f, density)
+                    tv.updateButtonZones(
+                        jumpL, jumpT, jumpR, jumpB,
+                        breakL, breakT, breakR, breakB,
+                        placeL, placeT, placeR, placeB
+                    )
+                }
+                delay(200)
             }
         }
 
@@ -255,7 +259,7 @@ fun GameScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(0.7f)),
+                    .background(Color.Black.copy(0.75f)),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -263,13 +267,19 @@ fun GameScreen(
                     modifier = Modifier
                         .background(Color(0xFF121A2B), RoundedCornerShape(16.dp))
                         .padding(24.dp)
+                        .width(280.dp)
                 ) {
                     Text("Пауза", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Сид: ${engine.seed}", color = Color.White.copy(0.6f), fontSize = 13.sp)
                     Spacer(Modifier.height(16.dp))
-                    Button(onClick = { showMenu = false }) { Text("Продолжить") }
+                    Button(onClick = { showMenu = false }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Продолжить")
+                    }
                     Spacer(Modifier.height(8.dp))
                     Button(
                         onClick = onExit,
+                        modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
                     ) { Text("Выйти в меню") }
                 }
@@ -279,14 +289,22 @@ fun GameScreen(
 }
 
 @Composable
-private fun ActionBtn(label: String, onClick: () -> Unit) {
-    Button(
-        onClick = onClick,
-        modifier = Modifier.size(width = 100.dp, height = 48.dp),
-        shape = RoundedCornerShape(12.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(0.2f))
+private fun PeButton(
+    label: String,
+    color: Color,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier
+            .size(width = 72.dp, height = 48.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(color)
+            .border(1.dp, Color.White.copy(0.3f), RoundedCornerShape(14.dp)),
+        contentAlignment = Alignment.Center
     ) {
-        Text(label, color = Color.White, fontSize = 13.sp)
+        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
     }
 }
 
+private fun dpToPx(dp: Float, density: androidx.compose.ui.unit.Density): Float =
+    with(density) { dp.dp.toPx() }
